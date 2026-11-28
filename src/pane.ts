@@ -1,4 +1,5 @@
 import { ItemView, Keymap, MarkdownView, Menu, Notice, Platform, setIcon, TFile, type App, type PaneType, type WorkspaceLeaf } from "obsidian";
+import { COPY_LABELS, copyItem, copyKind, copyText } from "./clipboard";
 import { DRAG_TYPE, embedFor, subpathOf, type DragPayload } from "./drag";
 import { MEDIA_KINDS, mediaKey, parseMedia, pdfPage, type MediaItem, type MediaKind } from "./media";
 import { pdfThumbnail } from "./pdf";
@@ -14,6 +15,7 @@ const REVEAL_LABEL = Platform.isMacOS ? "Reveal in Finder" : "Show in system exp
 
 const CARD_HINT = Platform.isDesktopApp
 	? `Click to show it in the note; drag it into a note to embed it there; ${Platform.isMacOS ? "Cmd" : "Ctrl"}-click to open the file; ` +
+		`${Platform.isMacOS ? "Cmd" : "Ctrl"}-C to copy it; ` +
 		`${Platform.isMacOS ? "Option" : "Alt"}-click: ${REVEAL_LABEL}; right-click for more.`
 	: "Tap to show it in the note; press and hold for more.";
 
@@ -104,12 +106,20 @@ export class MediaPane extends ItemView {
 			event.preventDefault();
 			this.itemMenu(item).showAtMouseEvent(event);
 		});
+		// Cmd/Ctrl-C on a focused card copies it like the menu's Copy item.
+		this.registerDomEvent(this.listEl, "keydown", (event: KeyboardEvent) => {
+			if (event.key.toLowerCase() !== "c" || !Keymap.isModifier(event, "Mod") || event.shiftKey || event.altKey) return;
+			const item = this.itemAt(event);
+			if (!item) return;
+			event.preventDefault();
+			void this.copy(item);
+		});
 		// A card dragged into a note embeds its file: the plugin's editor-drop handler writes the link for the note
 		// it lands in; any other drop target gets the embed as plain text.
 		this.registerDomEvent(this.listEl, "dragstart", (event: DragEvent) => {
 			const item = this.itemAt(event);
 			const payload = item ? this.dragPayload(item) : null;
-			const text = payload ? embedFor(this.app, payload, this.notePath ?? "") : null;
+			const text = item ? this.embed(item) : null;
 			if (!payload || !text || !event.dataTransfer) {
 				event.preventDefault();
 				return;
@@ -153,7 +163,7 @@ export class MediaPane extends ItemView {
 		this.renderItems(rebuild);
 	}
 
-	private itemAt(event: MouseEvent): MediaItem | undefined {
+	private itemAt(event: Event): MediaItem | undefined {
 		const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-index]");
 		const index = Number(button?.dataset.index);
 		return Number.isInteger(index) ? this.items[index] : undefined;
@@ -365,6 +375,12 @@ export class MediaPane extends ItemView {
 		menu.addItem((entry) => entry.setTitle("Show in note").setIcon("locate")
 			.onClick(() => void this.jumpToItem(item)));
 		const { file, url } = this.resolve(item);
+		const kind = copyKind(item, { file, url });
+		if (kind) menu.addItem((entry) => entry.setTitle(COPY_LABELS[kind]).setIcon("copy")
+			.onClick(() => void this.copy(item)));
+		const embed = this.embed(item);
+		if (embed) menu.addItem((entry) => entry.setTitle("Copy embed").setIcon("link")
+			.onClick(() => void copyText(embed)));
 		if (file) {
 			menu.addItem((entry) => entry.setTitle("Open in new tab").setIcon("file-plus")
 				.onClick(() => void this.openItem(item, "tab")));
@@ -375,6 +391,23 @@ export class MediaPane extends ItemView {
 				.onClick(() => void this.openItem(item, "tab")));
 		}
 		return menu;
+	}
+
+	/** The item's embed for this note (`![[figure.svg]]`, or `![](https://…)`); null for tables and missing files. */
+	private embed(item: MediaItem): string | null {
+		const payload = this.dragPayload(item);
+		return payload ? embedFor(this.app, payload, this.notePath ?? "") : null;
+	}
+
+	/** Copies the media where it has a pasteable form, else its embed (video, audio, web PDFs). */
+	private async copy(item: MediaItem): Promise<void> {
+		const source = this.resolve(item);
+		const embed = this.embed(item);
+		if (!copyKind(item, source)) {
+			if (!await copyText(embed) && !embed) new Notice("Nothing to copy: the file is missing.");
+			return;
+		}
+		await copyItem(this.app, this, item, source, this.notePath ?? "", embed);
 	}
 
 	private async jumpToItem(item: MediaItem): Promise<void> {
